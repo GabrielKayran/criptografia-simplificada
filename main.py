@@ -4,163 +4,228 @@ import random
 import math
 from typing import List
 
-# Configuration
-ROUNDS = 12 
+# CONFIGURAÇÃO GERAL DO ALGORITMO
 
-# Serpent S-Box 0 (High non-linearity)
+ROUNDS = 12  # Número de rodadas do algoritmo de cifra
+
+# Tabela de substituição (S-Box) baseada no Serpent.
+# Cada valor de 4 bits (0–15) é mapeado para outro valor de 4 bits,
+# introduzindo não linearidade no processo de cifragem.
 S_BOX = [3, 8, 15, 1, 10, 6, 5, 11, 14, 13, 4, 2, 7, 0, 9, 12]
+
+# Tabela inversa da S-Box, utilizada no processo de decifragem.
+# Garante que a substituição possa ser revertida corretamente.
 S_BOX_INV = [0] * 16
-for i, v in enumerate(S_BOX): S_BOX_INV[v] = i
+for i, v in enumerate(S_BOX):
+    S_BOX_INV[v] = i
 
-# Round Constants
-R_CON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36, 0x6C, 0xD8, 0xAB, 0x4D]
+# Constantes de rodada (RCON).
+# São utilizadas na expansão da chave para garantir variação
+# entre as subchaves de cada rodada.
+R_CON = [
+    0x01, 0x02, 0x04, 0x08,
+    0x10, 0x20, 0x40, 0x80,
+    0x1B, 0x36, 0x6C, 0xD8,
+    0xAB, 0x4D
+]
 
-# --- Helper Functions ---
 
+# FUNÇÕES AUXILIARES
 def list_to_int(bit_list: List[int]) -> int:
-    # Converts bit list [MSB...LSB] to integer
+    """
+    Converte uma lista de bits (MSB → LSB) em um inteiro.
+    Essa representação facilita operações como deslocamentos
+    e XOR durante a cifragem.
+    """
     out = 0
     for bit in bit_list:
         out = (out << 1) | bit
     return out
 
+
 def int_to_list(n: int, length: int) -> List[int]:
-    # Converts integer to bit list [MSB...LSB]
+    """
+    Converte um inteiro em uma lista de bits de tamanho fixo,
+    preservando a ordem MSB → LSB.
+    """
     return [int(b) for b in format(n, f'0{length}b')]
 
+
 def get_coprime_stride(n: int) -> int:
-    # Ensures stride is coprime to n (GCD=1) for bijectivity
-    stride = 11 
+    """
+    Seleciona um valor de 'stride' que seja coprimo com n.
+    Essa propriedade é essencial para garantir que a permutação
+    de bits seja bijetiva (reversível).
+    """
+    stride = 11
     while math.gcd(stride, n) != 1:
-        stride += 2 
+        stride += 2
     return stride
 
+
 def get_dynamic_pbox(n: int) -> List[int]:
+    """
+    Gera uma P-Box dinâmica para um bloco de n bits.
+    Cada posição i é mapeada para (i * stride) mod n,
+    produzindo uma permutação completa dos bits.
+    """
     stride = get_coprime_stride(n)
     return [(i * stride) % n for i in range(n)]
 
+
 def get_dynamic_pbox_inv(n: int) -> List[int]:
+    """
+    Constrói a permutação inversa da P-Box,
+    necessária para reverter o processo durante a decifragem.
+    """
     mapping = get_dynamic_pbox(n)
     inv_map = [0] * n
     for i, val in enumerate(mapping):
         inv_map[val] = i
     return inv_map
 
-# --- Core Cryptography ---
 
+# EXPANSÃO DE CHAVE
 def expand_key(master_key_int: int, rounds: int, n: int) -> List[int]:
+    """
+    Gera as subchaves de cada rodada a partir da chave mestre.
+    O processo utiliza rotações circulares e constantes de rodada
+    para garantir diversidade entre as subchaves.
+    """
     round_keys = []
     k = master_key_int
     mask = (1 << n) - 1
-    
+
     for r in range(rounds + 1):
-        # Circular Rotation
+        # Rotação circular de 3 bits à esquerda
         k = ((k << 3) | (k >> (n - 3))) & mask
-        
-        # XOR with RCON (if block size allows)
+
+        # Mistura com constante de rodada
         if r < len(R_CON):
-            if n >= 8: k ^= R_CON[r]
-            else: k ^= (R_CON[r] & mask)
-            
+            if n >= 8:
+                k ^= R_CON[r]
+            else:
+                k ^= (R_CON[r] & mask)
+
         round_keys.append(k)
+
     return round_keys
 
+
+# PERMUTAÇÃO DE BITS (P-BOX)
 def apply_p_box_fast(state: int, n: int, mapping: List[int]) -> int:
+    """
+    Aplica a permutação de bits definida pela P-Box.
+    Cada bit do estado é realocado conforme o mapeamento,
+    promovendo a difusão da informação.
+    """
     new_state = 0
+
     for i in range(n):
-        # Maps index i to mapping[i] (Big-Endian logic)
         if (state >> (n - 1 - i)) & 1:
             target_pos = n - 1 - mapping[i]
             new_state |= (1 << target_pos)
+
     return new_state
 
-# --- Public Interface (Spec Compliant) ---
 
+# INTERFACE DE CIFRAGEM
 def GEN(seed: List[int]) -> List[int]:
-    # Generates key of size 4 * len(seed) using SHA-256
+    """
+    Gera uma chave (lista de bits) a partir de uma semente usando SHA-256.
+    A saída tem tamanho 4 * len(seed). Um contador é usado para "estender" o material
+    caso sejam necessários mais bits.
+    """
     n_seed = len(seed)
     target_len = 4 * n_seed
-    
+
     seed_str = "".join(map(str, seed))
     bits = []
     counter = 0
-    
+
     while len(bits) < target_len:
-        # Use counter to extend key material
-        h_input = seed_str.encode() + counter.to_bytes(4, 'big')
-        h_val = hashlib.sha256(h_input).digest()
+        h_input = seed_str.encode() + counter.to_bytes(4, 'big')  # muda a entrada a cada iteração
+        h_val = hashlib.sha256(h_input).digest()                  # 32 bytes = 256 bits
+
         for byte in h_val:
-            bits.extend([int(b) for b in format(byte, '08b')])
+            bits.extend([int(b) for b in format(byte, '08b')])    # byte -> 8 bits
+
         counter += 1
-        
+
     return bits[:target_len]
 
+
 def ENC(K: List[int], M: List[int]) -> List[int]:
+    """
+    Cifra um bloco M com a chave K (mesmo tamanho).
+    Estrutura: whitening inicial, e em cada rodada:
+      (1) S-Box em nibbles (4 bits), (2) P-Box (permuta bits), (3) XOR com subchave.
+    """
     n = len(M)
-    
     if len(K) != n:
-        raise ValueError(f"Key length ({len(K)}) differs from message ({n}).")
-    
+        raise ValueError("Chave e mensagem devem ter o mesmo tamanho.")
+
     state = list_to_int(M)
     key_int = list_to_int(K)
-    
-    p_box_map = get_dynamic_pbox(n)
-    round_keys = expand_key(key_int, ROUNDS, n)
-    
-    state ^= round_keys[0] # Whitening
-    
+
+    p_box_map = get_dynamic_pbox(n)                 # mapeamento da permutação de bits
+    round_keys = expand_key(key_int, ROUNDS, n)     # subchaves por rodada
+
+    state ^= round_keys[0]  # whitening: mistura inicial com subchave
+
     for r in range(ROUNDS):
-        # S-Box Layer
+        # --- S-Box: substitui cada grupo de 4 bits (nibble) ---
         new_s = 0
-        # Process MSB to LSB to maintain list alignment
         for i in range(0, n, 4):
-            shift = n - 4 - i
-            nibble = (state >> shift) & 0xF
-            new_s |= (S_BOX[nibble] << shift)
-            
+            shift = n - 4 - i                       # posição do nibble (MSB -> LSB)
+            nibble = (state >> shift) & 0xF         # extrai 4 bits
+            new_s |= (S_BOX[nibble] << shift)       # substitui e recoloca no mesmo lugar
         state = new_s
 
-        # P-Box Layer
-        if r < ROUNDS - 1:
+        # --- P-Box: permuta os bits para espalhar a informação ---
+        if r < ROUNDS - 1:                          # (não aplica na última rodada)
             state = apply_p_box_fast(state, n, p_box_map)
-            
-        # Key Mixing
-        state ^= round_keys[r + 1]
-        
+
+        state ^= round_keys[r + 1]                  # key mixing: XOR com subchave da rodada
+
     return int_to_list(state, n)
 
+
 def DEC(K: List[int], C: List[int]) -> List[int]:
+    """
+    Decifra um bloco C com a chave K (mesmo tamanho), revertendo ENC.
+    Rodadas em ordem reversa: desfaz XOR da subchave, desfaz P-Box, desfaz S-Box,
+    e ao final desfaz o whitening.
+    """
     n = len(C)
-    
     if len(K) != n:
-        raise ValueError(f"Key length ({len(K)}) differs from cipher ({n}).")
-    
+        raise ValueError("Chave e cifra devem ter o mesmo tamanho.")
+
     state = list_to_int(C)
     key_int = list_to_int(K)
-    
-    p_box_inv = get_dynamic_pbox_inv(n)
-    round_keys = expand_key(key_int, ROUNDS, n)
-    
+
+    p_box_inv = get_dynamic_pbox_inv(n)             # permutação inversa
+    round_keys = expand_key(key_int, ROUNDS, n)     # mesmas subchaves do ENC
+
     for r in reversed(range(ROUNDS)):
-        state ^= round_keys[r + 1]
-        
-        if r < ROUNDS - 1:
+        state ^= round_keys[r + 1]                  # desfaz key mixing
+
+        if r < ROUNDS - 1:                          # desfaz P-Box onde ela foi aplicada
             state = apply_p_box_fast(state, n, p_box_inv)
-            
+
+        # --- S-Box inversa: desfaz a substituição de nibbles ---
         new_s = 0
-        # Inverse S-Box (MSB-first)
         for i in range(0, n, 4):
             shift = n - 4 - i
             nibble = (state >> shift) & 0xF
             new_s |= (S_BOX_INV[nibble] << shift)
-        
         state = new_s
-        
-    state ^= round_keys[0]
+
+    state ^= round_keys[0]                          # desfaz whitening
     return int_to_list(state, n)
 
-# --- Testing & Audit ---
 
+# TESTES E AVALIAÇÃO
 def teste_colisao_exaustiva():
     print("\n[4] TESTE DE COLISÃO / BIJEÇÃO (Brute-Force em Bloco Pequeno)")
     print("    Verificando se existem duas mensagens diferentes que geram a mesma cifra...")
